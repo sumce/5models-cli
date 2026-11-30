@@ -1,0 +1,13 @@
+/target/
+burp.xml
+*.xml
+!*.example.xml
+downloads/
+*.rar
+*.zip
+*.7z
+*.oiv
+session.json
+.env
+.DS_Store
+Thumbs.db
