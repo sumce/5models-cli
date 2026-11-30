@@ -129,6 +129,12 @@ enum Commands {
         /// Only resolve and print the direct files.gta5-mods.com URL
         #[arg(long)]
         url_only: bool,
+        /// Number of concurrent download threads (uses HTTP Range requests when supported)
+        #[arg(short = 'j', long, default_value_t = 8)]
+        threads: usize,
+        /// Hide download progress output
+        #[arg(long)]
+        no_progress: bool,
     },
     /// Like or unlike a mod (/file/like)
     Like {
@@ -414,16 +420,28 @@ fn main() -> Result<()> {
             version,
             out,
             url_only,
+            threads,
+            no_progress,
         } => {
-            let res = client.download(&target, version, out.as_deref(), url_only)?;
+            let show_progress = !cli.json && !url_only && !no_progress;
+            let res = client.download(
+                &target,
+                version,
+                out.as_deref(),
+                url_only,
+                threads,
+                show_progress,
+            )?;
             if cli.json {
                 print_json(&res)?;
             } else if url_only {
                 println!("{}", res.download_url);
             } else {
                 println!(
-                    "Downloaded {} bytes from {}\nSaved to: {}",
+                    "Downloaded {} bytes ({} thread{}) from {}\nSaved to: {}",
                     res.bytes.unwrap_or(0),
+                    res.threads_used.unwrap_or(1),
+                    if res.threads_used.unwrap_or(1) == 1 { "" } else { "s" },
                     res.download_url,
                     res.saved_path.as_deref().unwrap_or("-")
                 );

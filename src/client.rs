@@ -11,12 +11,17 @@ use crate::session::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, ORIGIN, REFERER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    COOKIE, ORIGIN, RANGE, REFERER,
+};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use url::Url;
 
 const USER_AGENT: &str =
@@ -392,6 +397,8 @@ impl Gta5ModsClient {
         version_id: Option<u64>,
         out: Option<&Path>,
         url_only: bool,
+        threads: usize,
+        show_progress: bool,
     ) -> Result<DownloadResult> {
         let (file_id, resolved_version_id, dl_page_url, referer_url) = if target.contains("/download/") {
             let u = self.resolve_target_url(target)?;
@@ -447,6 +454,7 @@ impl Gta5ModsClient {
                 download_url: file_url.to_string(),
                 saved_path: None,
                 bytes: None,
+                threads_used: None,
             });
         }
 
@@ -457,26 +465,77 @@ impl Gta5ModsClient {
             None => PathBuf::from(&filename),
         };
         if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
 
-        let mut req = self.http.get(file_url.clone()).header(
-            REFERER,
-            format!("{}/", self.base_url.as_str().trim_end_matches('/')),
-        );
-        if let Some(cookie) = build_cookie_header(&self.session, &file_url) {
-            req = req.header(COOKIE, cookie);
-        }
-        let mut resp = req
-            .send()
-            .with_context(|| format!("failed to download {file_url}"))?;
-        if !resp.status().is_success() {
-            bail!("download failed with HTTP {} from {file_url}", resp.status());
-        }
-        let mut file = File::create(&dest_path)
-            .with_context(|| format!("failed to create file {}", dest_path.display()))?;
-        let bytes = std::io::copy(&mut resp, &mut file)?;
-        file.flush()?;
+        let dl_client = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(USER_AGENT)
+            .build()
+            .context("failed to build download HTTP client")?;
+        let referer = format!("{}/", self.base_url.as_str().trim_end_matches('/'));
+        let cookie = build_cookie_header(&self.session, &file_url);
+        let requested_threads = threads.max(1);
+
+        let (bytes, threads_used) = if requested_threads > 1 {
+            match probe_range_support(&dl_client, &file_url, &referer, cookie.as_deref())? {
+                RangeProbe::Supported { total_size } if total_size >= 512 * 1024 => {
+                    let actual_threads = requested_threads
+                        .min((total_size / (256 * 1024)).max(1) as usize);
+                    if actual_threads > 1 {
+                        let n = download_parallel(
+                            &dl_client,
+                            &file_url,
+                            &referer,
+                            cookie.as_deref(),
+                            &dest_path,
+                            total_size,
+                            actual_threads,
+                            show_progress,
+                        )?;
+                        (n, actual_threads)
+                    } else {
+                        let n = download_single(
+                            &dl_client,
+                            &file_url,
+                            &referer,
+                            cookie.as_deref(),
+                            &dest_path,
+                            None,
+                            show_progress,
+                        )?;
+                        (n, 1)
+                    }
+                }
+                RangeProbe::FullResponse(resp) => {
+                    let n = write_response_to_file(resp, &dest_path, show_progress)?;
+                    (n, 1)
+                }
+                _ => {
+                    let n = download_single(
+                        &dl_client,
+                        &file_url,
+                        &referer,
+                        cookie.as_deref(),
+                        &dest_path,
+                        None,
+                        show_progress,
+                    )?;
+                    (n, 1)
+                }
+            }
+        } else {
+            let n = download_single(
+                &dl_client,
+                &file_url,
+                &referer,
+                cookie.as_deref(),
+                &dest_path,
+                None,
+                show_progress,
+            )?;
+            (n, 1)
+        };
 
         Ok(DownloadResult {
             file_id,
@@ -484,6 +543,7 @@ impl Gta5ModsClient {
             download_url: file_url.to_string(),
             saved_path: Some(dest_path.display().to_string()),
             bytes: Some(bytes),
+            threads_used: Some(threads_used),
         })
     }
 
@@ -684,4 +744,364 @@ fn extract_filename_from_url(url: &Url) -> String {
         .next()
         .map(|(_, v)| v.into_owned())
         .unwrap_or_else(|| raw.to_string())
+}
+
+enum RangeProbe {
+    Supported { total_size: u64 },
+    FullResponse(reqwest::blocking::Response),
+    Unsupported,
+}
+
+fn parse_total_from_content_range(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().rsplit_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.trim().parse::<u64>().ok()
+}
+
+fn probe_range_support(
+    client: &Client,
+    url: &Url,
+    referer: &str,
+    cookie: Option<&str>,
+) -> Result<RangeProbe> {
+    let mut head_req = client.head(url.clone()).header(REFERER, referer);
+    if let Some(c) = cookie {
+        head_req = head_req.header(COOKIE, c);
+    }
+    if let Ok(resp) = head_req.send() {
+        if resp.status().is_success() {
+            let accepts_bytes = resp
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+            let content_len = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if accepts_bytes {
+                if let Some(total_size) = content_len {
+                    return Ok(RangeProbe::Supported { total_size });
+                }
+            }
+        }
+    }
+
+    let mut get_req = client
+        .get(url.clone())
+        .header(REFERER, referer)
+        .header(RANGE, "bytes=0-0");
+    if let Some(c) = cookie {
+        get_req = get_req.header(COOKIE, c);
+    }
+    let resp = get_req
+        .send()
+        .with_context(|| format!("failed to probe download URL {url}"))?;
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        if let Some(total_size) = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range)
+        {
+            return Ok(RangeProbe::Supported { total_size });
+        }
+    }
+    if resp.status().is_success() {
+        return Ok(RangeProbe::FullResponse(resp));
+    }
+    Ok(RangeProbe::Unsupported)
+}
+
+struct WorkerGuard<'a> {
+    active: &'a AtomicUsize,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn temp_part_path(dest_path: &Path) -> PathBuf {
+    let mut os = dest_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn finalize_part_file(part_path: &Path, dest_path: &Path) -> Result<()> {
+    if dest_path.exists() {
+        let _ = fs::remove_file(dest_path);
+    }
+    fs::rename(part_path, dest_path).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            part_path.display(),
+            dest_path.display()
+        )
+    })
+}
+
+fn download_parallel(
+    client: &Client,
+    url: &Url,
+    referer: &str,
+    cookie: Option<&str>,
+    dest_path: &Path,
+    total_size: u64,
+    threads: usize,
+    show_progress: bool,
+) -> Result<u64> {
+    let part_path = temp_part_path(dest_path);
+    {
+        let f = File::create(&part_path)
+            .with_context(|| format!("failed to create temp file {}", part_path.display()))?;
+        f.set_len(total_size)
+            .with_context(|| format!("failed to pre-allocate {total_size} bytes"))?;
+    }
+
+    let chunk_size = total_size.div_ceil(threads as u64);
+    let mut ranges = Vec::with_capacity(threads);
+    let mut start = 0u64;
+    while start < total_size {
+        let end = (start + chunk_size - 1).min(total_size - 1);
+        ranges.push((start, end));
+        start = end + 1;
+    }
+
+    let downloaded = AtomicU64::new(0);
+    let active_workers = AtomicUsize::new(ranges.len());
+    let started = Instant::now();
+
+    let res: Result<()> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (c_start, c_end) in ranges {
+            let downloaded_ref = &downloaded;
+            let active_ref = &active_workers;
+            let part_ref = &part_path;
+            handles.push(s.spawn(move || -> Result<()> {
+                let _guard = WorkerGuard { active: active_ref };
+                download_chunk(
+                    client,
+                    url,
+                    referer,
+                    cookie,
+                    part_ref,
+                    c_start,
+                    c_end,
+                    downloaded_ref,
+                )
+            }));
+        }
+
+        while active_workers.load(Ordering::Acquire) > 0 {
+            if show_progress {
+                print_progress(
+                    downloaded.load(Ordering::Relaxed),
+                    Some(total_size),
+                    threads,
+                    started.elapsed(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+
+        for h in handles {
+            match h.join() {
+                Ok(inner) => inner?,
+                Err(_) => bail!("download worker thread panicked"),
+            }
+        }
+        Ok(())
+    });
+
+    if let Err(e) = res {
+        let _ = fs::remove_file(&part_path);
+        if show_progress {
+            eprintln!();
+        }
+        return Err(e);
+    }
+
+    if show_progress {
+        print_progress(total_size, Some(total_size), threads, started.elapsed());
+        eprintln!();
+    }
+
+    finalize_part_file(&part_path, dest_path)?;
+    Ok(total_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_chunk(
+    client: &Client,
+    url: &Url,
+    referer: &str,
+    cookie: Option<&str>,
+    part_path: &Path,
+    start: u64,
+    end: u64,
+    downloaded: &AtomicU64,
+) -> Result<()> {
+    let expected_len = end - start + 1;
+    let range_header = format!("bytes={start}-{end}");
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for _attempt in 0..3 {
+        let mut written_this_attempt = 0u64;
+        let attempt_res: Result<()> = (|| {
+            let mut req = client
+                .get(url.clone())
+                .header(REFERER, referer)
+                .header(RANGE, &range_header);
+            if let Some(c) = cookie {
+                req = req.header(COOKIE, c);
+            }
+            let mut resp = req
+                .send()
+                .with_context(|| format!("range request failed ({range_header})"))?;
+            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                bail!(
+                    "expected HTTP 206 for {range_header}, got {}",
+                    resp.status()
+                );
+            }
+
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(part_path)
+                .with_context(|| format!("failed to open {}", part_path.display()))?;
+            file.seek(SeekFrom::Start(start))?;
+
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = resp.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let remaining = expected_len.saturating_sub(written_this_attempt);
+                if remaining == 0 {
+                    break;
+                }
+                let to_write = (n as u64).min(remaining) as usize;
+                file.write_all(&buf[..to_write])?;
+                written_this_attempt += to_write as u64;
+                downloaded.fetch_add(to_write as u64, Ordering::Relaxed);
+            }
+
+            if written_this_attempt != expected_len {
+                bail!(
+                    "incomplete chunk {range_header}: wrote {written_this_attempt} of {expected_len} bytes"
+                );
+            }
+            file.flush()?;
+            Ok(())
+        })();
+
+        match attempt_res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if written_this_attempt > 0 {
+                    downloaded.fetch_sub(written_this_attempt, Ordering::Relaxed);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("chunk {range_header} failed")))
+}
+
+fn download_single(
+    client: &Client,
+    url: &Url,
+    referer: &str,
+    cookie: Option<&str>,
+    dest_path: &Path,
+    _expected_size: Option<u64>,
+    show_progress: bool,
+) -> Result<u64> {
+    let mut req = client.get(url.clone()).header(REFERER, referer);
+    if let Some(c) = cookie {
+        req = req.header(COOKIE, c);
+    }
+    let resp = req
+        .send()
+        .with_context(|| format!("failed to download {url}"))?;
+    if !resp.status().is_success() {
+        bail!("download failed with HTTP {} from {url}", resp.status());
+    }
+    write_response_to_file(resp, dest_path, show_progress)
+}
+
+fn write_response_to_file(
+    mut resp: reqwest::blocking::Response,
+    dest_path: &Path,
+    show_progress: bool,
+) -> Result<u64> {
+    let total_size = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let part_path = temp_part_path(dest_path);
+    let mut file = File::create(&part_path)
+        .with_context(|| format!("failed to create file {}", part_path.display()))?;
+
+    let mut total_written = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    let started = Instant::now();
+    let mut last_draw = Instant::now();
+
+    let copy_res: Result<()> = (|| {
+        loop {
+            let n = resp.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            total_written += n as u64;
+            if show_progress && last_draw.elapsed() >= Duration::from_millis(120) {
+                print_progress(total_written, total_size, 1, started.elapsed());
+                last_draw = Instant::now();
+            }
+        }
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&part_path);
+        if show_progress {
+            eprintln!();
+        }
+        return Err(e);
+    }
+
+    if show_progress {
+        print_progress(total_written, total_size, 1, started.elapsed());
+        eprintln!();
+    }
+
+    finalize_part_file(&part_path, dest_path)?;
+    Ok(total_written)
+}
+
+fn print_progress(done: u64, total: Option<u64>, threads: usize, elapsed: Duration) {
+    let secs = elapsed.as_secs_f64().max(0.001);
+    let speed_mb = (done as f64 / (1024.0 * 1024.0)) / secs;
+    let done_mb = done as f64 / (1024.0 * 1024.0);
+    if let Some(tot) = total.filter(|&t| t > 0) {
+        let tot_mb = tot as f64 / (1024.0 * 1024.0);
+        let pct = (done as f64 / tot as f64) * 100.0;
+        eprint!(
+            "\rDownloading [{threads}t]: {done_mb:.2} / {tot_mb:.2} MB ({pct:.1}%) | {speed_mb:.2} MB/s   "
+        );
+    } else {
+        eprint!("\rDownloading [{threads}t]: {done_mb:.2} MB | {speed_mb:.2} MB/s   ");
+    }
+    let _ = io::stderr().flush();
 }

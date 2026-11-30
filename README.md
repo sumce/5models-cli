@@ -45,9 +45,9 @@ cargo run -- search R18
 # 查看模组详情（含 file_id、版本、评分、评论）
 cargo run -- info vehicles/bmw-m3-m-performance-2021-add-on-extras
 
-# 解析下载直链或直接下载压缩包
+# 解析下载直链或多线程下载压缩包（默认 8 线程，支持 -j/--threads 自定义，不支持 Range 时自动回退单线程）
 cargo run -- download vehicles/rs-4-avant-competition-plus-add-on-legacy-enhanced --url-only
-cargo run -- download vehicles/rs-4-avant-competition-plus-add-on-legacy-enhanced --out ./downloads
+cargo run -- download vehicles/rs-4-avant-competition-plus-add-on-legacy-enhanced --out ./downloads -j 8
 
 # 点赞 / 取消点赞 / 关注 / 收藏（支持传数字 file_id 或模组路径）
 cargo run -- like 251990

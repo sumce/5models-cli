@@ -75,6 +75,9 @@ fn handle_conn(mut stream: std::net::TcpStream, state: &MockState) {
         .unwrap()
         .push((method.clone(), path.clone(), head_str.clone(), body_str.clone()));
 
+    let big_payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
+    let mut is_head_with_len: Option<usize> = None;
+
     let (status, extra_headers, content_type, resp_body): (&str, Vec<String>, &str, Vec<u8>) =
         match (method.as_str(), path.as_str()) {
             ("GET", "/zh/login") => (
@@ -206,6 +209,49 @@ fn handle_conn(mut stream: std::net::TcpStream, state: &MockState) {
                 "application/x-rar-compressed",
                 b"Rar!FAKE_ARCHIVE_BYTES".to_vec(),
             ),
+            ("GET", "/zh/vehicles/big-mod/download/999") => (
+                "200 OK",
+                vec![],
+                "text/html; charset=utf-8",
+                r#"<!DOCTYPE html><html><body><div class="panel-body"><a class="btn btn-download" href="/uploads/big/big_mod.rar">dl</a><iframe class="download-frame" data-src="/uploads/big/big_mod.rar"></iframe></div></body></html>"#.as_bytes().to_vec(),
+            ),
+            ("HEAD", "/uploads/big/big_mod.rar") => {
+                is_head_with_len = Some(big_payload.len());
+                (
+                    "200 OK",
+                    vec!["Accept-Ranges: bytes".to_string()],
+                    "application/x-rar-compressed",
+                    Vec::new(),
+                )
+            }
+            ("GET", "/uploads/big/big_mod.rar") => {
+                let range_line = head_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                if let Some(rng) = range_line.and_then(|r| r.strip_prefix("bytes=").map(str::to_string)) {
+                    let (s, e) = rng.split_once('-').unwrap();
+                    let start: usize = s.parse().unwrap();
+                    let end: usize = e.parse().unwrap();
+                    let slice = big_payload[start..=end].to_vec();
+                    (
+                        "206 Partial Content",
+                        vec![
+                            "Accept-Ranges: bytes".to_string(),
+                            format!("Content-Range: bytes {start}-{end}/{}", big_payload.len()),
+                        ],
+                        "application/x-rar-compressed",
+                        slice,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        vec!["Accept-Ranges: bytes".to_string()],
+                        "application/x-rar-compressed",
+                        big_payload,
+                    )
+                }
+            }
             ("POST", "/file/like") | ("DELETE", "/file/like") => (
                 "200 OK",
                 vec![],
@@ -250,7 +296,8 @@ fn handle_conn(mut stream: std::net::TcpStream, state: &MockState) {
             _ => ("404 Not Found", vec![], "text/plain", b"not found".to_vec()),
         };
 
-    let mut resp = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n", resp_body.len());
+    let clen = is_head_with_len.unwrap_or(resp_body.len());
+    let mut resp = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {clen}\r\nConnection: close\r\n");
     for h in extra_headers {
         resp.push_str(&h);
         resp.push_str("\r\n");
@@ -313,11 +360,48 @@ fn end_to_end_mock_api_flow() {
 
     let dl_path = temp_dir.join("downloads");
     let dl = client
-        .download("vehicles/bmw-m3-m-performance-2021-add-on-extras", None, Some(&dl_path), false)
+        .download(
+            "vehicles/bmw-m3-m-performance-2021-add-on-extras",
+            None,
+            Some(&dl_path),
+            false,
+            8,
+            false,
+        )
         .unwrap();
     assert_eq!(dl.bytes, Some(22));
+    assert_eq!(dl.threads_used, Some(1));
     let saved = std::fs::read(dl.saved_path.unwrap()).unwrap();
     assert_eq!(saved, b"Rar!FAKE_ARCHIVE_BYTES");
+
+    // 6b. Multi-threaded Range download (1.5 MB across 4 threads)
+    let big_dl = client
+        .download(
+            "/zh/vehicles/big-mod/download/999",
+            None,
+            Some(&dl_path),
+            false,
+            4,
+            false,
+        )
+        .unwrap();
+    assert_eq!(big_dl.bytes, Some(1536 * 1024));
+    assert_eq!(big_dl.threads_used, Some(4));
+    let big_saved = std::fs::read(big_dl.saved_path.unwrap()).unwrap();
+    let expected_big: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
+    assert_eq!(big_saved, expected_big);
+    let range_reqs = state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, h, _)| {
+            m == "GET"
+                && p == "/uploads/big/big_mod.rar"
+                && h.to_ascii_lowercase().contains("range:")
+        })
+        .count();
+    assert_eq!(range_reqs, 4);
 
     // 7. Like / Unlike / Follow / Bookmark
     assert!(client.like(251990, false).unwrap().success);

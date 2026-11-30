@@ -508,8 +508,8 @@ pub fn parse_download_page(html: &str) -> Option<String> {
             return Some(href.trim().to_string());
         }
     }
-    // Fallback for custom test/mirror hosts: iframe.download-frame or link inside .panel-body
-    if let Some(a) = doc.select(&sel(".panel-body p strong a[href]")).next() {
+    // Fallback for custom test/mirror hosts: link pointing to /uploads/
+    if let Some(a) = doc.select(&sel(r#".panel-body p strong a[href], a[href*="/uploads/"]"#)).next() {
         if let Some(href) = a.value().attr("href") {
             if href.contains("/uploads/") {
                 return Some(href.trim().to_string());

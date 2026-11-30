@@ -150,6 +150,8 @@ pub struct DownloadResult {
     pub download_url: String,
     pub saved_path: Option<String>,
     pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_used: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
