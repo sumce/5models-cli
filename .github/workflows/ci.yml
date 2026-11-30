@@ -19,17 +19,21 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             bin_name: gta5mods
-            archive_ext: tar.gz
+            single_file: gta5mods-linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: gta5mods.exe
-            archive_ext: zip
+            single_file: gta5mods-windows-x86_64.exe
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -45,40 +49,34 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-musl-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-musl-cargo-
 
       - name: Run tests
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo test --locked --target ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build single-file release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Verify CLI help output
-        shell: bash
-        run: ./target/${{ matrix.target }}/release/${{ matrix.bin_name }} --help
-
-      - name: Package artifact (Linux)
-        if: runner.os == 'Linux'
+      - name: Verify standalone binary
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/
-          cp README.md docs/api-spec.md dist/
-          tar -czvf "gta5mods-${{ matrix.target }}.tar.gz" -C dist .
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ls -lh "$BIN"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            file "$BIN"
+            ldd "$BIN" || true
+          fi
+          "$BIN" --help
+          cp "$BIN" "${{ matrix.single_file }}"
 
-      - name: Package artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/
-          Copy-Item README.md, docs/api-spec.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "gta5mods-${{ matrix.target }}.zip"
-
-      - name: Upload build artifact
+      - name: Upload single-file binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gta5mods-${{ matrix.target }}
-          path: gta5mods-${{ matrix.target }}.${{ matrix.archive_ext }}
+          name: ${{ matrix.single_file }}
+          path: ${{ matrix.single_file }}

@@ -23,17 +23,21 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             bin_name: gta5mods
-            archive_ext: tar.gz
+            single_file: gta5mods-linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: gta5mods.exe
-            archive_ext: zip
+            single_file: gta5mods-windows-x86_64.exe
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,48 +45,30 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Run tests
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo test --locked --target ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build single-file release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package release archive (Linux)
-        if: runner.os == 'Linux'
+      - name: Prepare single-file asset
         shell: bash
-        run: |
-          TAG="${{ github.ref_name }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/
-          cp README.md docs/api-spec.md dist/
-          tar -czvf "gta5mods-${TAG}-${{ matrix.target }}.tar.gz" -C dist .
+        run: cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${{ matrix.single_file }}"
 
-      - name: Package release archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ inputs.tag }}"
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist/
-          Copy-Item README.md, docs/api-spec.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "gta5mods-$tag-${{ matrix.target }}.zip"
-
-      - name: Upload release artifacts
+      - name: Upload release asset
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
-          path: gta5mods-*.${{ matrix.archive_ext }}
+          name: release-${{ matrix.single_file }}
+          path: ${{ matrix.single_file }}
 
   publish:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download all assets
         uses: actions/download-artifact@v4
         with:
           path: artifacts

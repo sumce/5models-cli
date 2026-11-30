@@ -60,8 +60,15 @@ cargo run -- comment add 251990 "Nice mod!" --rating 5
 cargo run -- comment delete 2494877
 ```
 
-## GitHub Actions 自动编译构建 (Windows & Linux)
+## GitHub Actions 自动编译构建 (Windows & Linux 单文件版)
 
-- **CI 工作流** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))：每次推送到 `main` 分支或提交 PR 时，自动在 `ubuntu-latest` (`x86_64-unknown-linux-gnu`) 和 `windows-latest` (`x86_64-pc-windows-msvc`) 上执行 `cargo test --locked`、`cargo build --release --locked`，并打包上传对应平台二进制产物。
-- **Release 工作流** ([`.github/workflows/release.yml`](.github/workflows/release.yml))：推送形如 `v0.1.0` 的标签（或手动触发 `workflow_dispatch`）时，自动编译 Windows (`.zip`) 与 Linux (`.tar.gz`) 压缩包并发布 GitHub Release。
+项目通过 [`.cargo/config.toml`](.cargo/config.toml) 与 `Cargo.toml` 的 `[profile.release]`（`opt-level = "z"`、`lto = true`、`strip = true`）启用全静态单文件构建：
+
+- **Windows (`x86_64-pc-windows-msvc`)**：启用 `+crt-static` 静态链接 MSVC 运行时，生成的 `gta5mods-windows-x86_64.exe` 无需安装 VC++ Redistributable 即可独立运行。
+- **Linux (`x86_64-unknown-linux-musl`)**：使用 `musl` 静态链接（配合 `rustls` 无 OpenSSL 依赖），生成的 `gta5mods-linux-x86_64` 为零外部依赖静态 ELF 可执行文件，可在任意发行版直接运行。
+
+工作流说明：
+- **CI 工作流** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))：每次推送到 `main` 分支或提交 PR 时，自动在 `ubuntu-latest` 和 `windows-latest` 上运行测试并产出单文件产物。
+- **Release 工作流** ([`.github/workflows/release.yml`](.github/workflows/release.yml))：推送形如 `v0.1.0` 的标签（或手动触发 `workflow_dispatch`）时，自动构建并发布单文件版 Release 附件（`gta5mods-windows-x86_64.exe`、`gta5mods-linux-x86_64`）。
+
 
