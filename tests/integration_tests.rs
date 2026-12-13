@@ -239,6 +239,7 @@ fn handle_conn(mut stream: std::net::TcpStream, state: &MockState) {
                         vec![
                             "Accept-Ranges: bytes".to_string(),
                             format!("Content-Range: bytes {start}-{end}/{}", big_payload.len()),
+                            "ETag: \"mock-v1\"".to_string(),
                         ],
                         "application/x-rar-compressed",
                         slice,
@@ -317,6 +318,10 @@ fn end_to_end_mock_api_flow() {
 
     let mut client = Gta5ModsClient::new(&base_url, "zh", session_path.clone()).unwrap();
 
+    // Reject foreign origins before sending any API request.
+    assert!(client.mod_info("https://example.invalid/vehicles/test").is_err());
+    assert!(state.requests.lock().unwrap().is_empty());
+
     // 1. Login
     let login = client.login("testuser", "secret", true).unwrap();
     assert!(login.success);
@@ -359,6 +364,7 @@ fn end_to_end_mock_api_flow() {
     assert!(info.comments[0].is_pinned);
 
     let dl_path = temp_dir.join("downloads");
+    std::fs::create_dir_all(&dl_path).unwrap();
     let dl = client
         .download(
             "vehicles/bmw-m3-m-performance-2021-add-on-extras",
@@ -401,7 +407,11 @@ fn end_to_end_mock_api_flow() {
                 && h.to_ascii_lowercase().contains("range:")
         })
         .count();
-    assert_eq!(range_reqs, 4);
+    assert_eq!(range_reqs, 5);
+
+    // Existing files must not be overwritten.
+    assert!(client.download("/zh/vehicles/big-mod/download/999", None, Some(&dl_path), false, 4, false).is_err());
+    assert_eq!(std::fs::read(dl_path.join("big_mod.rar")).unwrap(), expected_big);
 
     // 7. Like / Unlike / Follow / Bookmark
     assert!(client.like(251990, false).unwrap().success);

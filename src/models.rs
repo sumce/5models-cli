@@ -8,10 +8,16 @@ pub struct StoredCookie {
     pub domain: String,
     pub path: String,
     pub secure: bool,
+    #[serde(default = "default_host_only")]
+    pub host_only: bool,
 }
+
+fn default_host_only() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionData {
+    #[serde(default)]
+    pub origin: Option<String>,
     pub cookies: BTreeMap<String, StoredCookie>,
     pub csrf_token: Option<String>,
     pub user: Option<UserInfo>,

@@ -12,8 +12,8 @@ use crate::session::{
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    COOKIE, ORIGIN, RANGE, REFERER,
+    HeaderMap, HeaderValue, ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    COOKIE, ORIGIN, RANGE, REFERER, ETAG, IF_RANGE, ACCEPT_ENCODING,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::json;
@@ -39,13 +39,31 @@ impl Gta5ModsClient {
     pub fn new(base_url: &str, locale: &str, session_path: PathBuf) -> Result<Self> {
         let base_url = Url::parse(base_url.trim_end_matches('/'))
             .with_context(|| format!("invalid base URL: {base_url}"))?;
+        if !matches!(base_url.scheme(), "https" | "http")
+            || !base_url.username().is_empty() || base_url.password().is_some()
+            || base_url.query().is_some() || base_url.fragment().is_some()
+            || base_url.path() != "/"
+        {
+            bail!("base URL must be an HTTP(S) origin without credentials");
+        }
+        if base_url.scheme() == "http" && !matches!(base_url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+            bail!("unencrypted HTTP is only allowed for local testing");
+        }
         let locale_prefix = normalize_locale_prefix(locale);
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .build()
             .context("failed to build HTTP client")?;
-        let session = load_session(&session_path)?;
+        let mut session = load_session(&session_path)?;
+        let origin = base_url.origin().ascii_serialization();
+        if session.origin.as_deref() != Some(origin.as_str()) {
+            // Only the original production origin may migrate an unscoped legacy session.
+            if session.origin.is_some() || origin != "https://www.gta5-mods.com" {
+                session = SessionData::default();
+            }
+            session.origin = Some(origin);
+        }
 
         Ok(Self {
             base_url,
@@ -115,6 +133,9 @@ impl Gta5ModsClient {
         mut body: Option<Vec<u8>>,
     ) -> Result<(StatusCode, Url, HeaderMap, Vec<u8>)> {
         for _hop in 0..8 {
+            if url.origin() != self.base_url.origin() || !url.username().is_empty() || url.password().is_some() {
+                bail!("refusing cross-origin or credential-bearing API URL");
+            }
             let mut req = self.http.request(method.clone(), url.clone());
             req = req.headers(headers.clone());
             if let Some(cookie) = build_cookie_header(&self.session, &url) {
@@ -126,7 +147,7 @@ impl Gta5ModsClient {
 
             let resp = req
                 .send()
-                .with_context(|| format!("HTTP request failed: {method} {url}"))?;
+                .with_context(|| format!("HTTP request failed: {method}"))?;
             let status = resp.status();
             let resp_headers = resp.headers().clone();
             update_cookies_from_headers(&mut self.session, &resp_headers, &url);
@@ -210,6 +231,7 @@ impl Gta5ModsClient {
     }
 
     fn refresh_csrf_token(&mut self) -> Result<String> {
+        self.session.csrf_token = None;
         let home = self.url_with_prefix("/")?;
         let _ = self.get_html(home)?;
         self.session
@@ -287,8 +309,11 @@ impl Gta5ModsClient {
             verified_username = extract_logged_in_user(&html);
         }
         let cookie_names: Vec<String> = self.session.cookies.keys().cloned().collect();
-        let authenticated = verified_username.is_some()
-            || (self.session.user.is_some() && self.session.cookies.contains_key("_gta5-mods_session"));
+        let authenticated = if verify {
+            verified_username.is_some()
+        } else {
+            self.session.user.is_some() && self.session.cookies.contains_key("_gta5-mods_session")
+        };
 
         Ok(WhoamiResult {
             authenticated,
@@ -446,6 +471,13 @@ impl Gta5ModsClient {
         let raw_file_url = parse_download_page(&dl_html)
             .ok_or_else(|| anyhow!("failed to extract direct download URL from {dl_page_url}"))?;
         let file_url = dl_page_url.join(&raw_file_url)?;
+        let trusted_cdn = self.base_url.origin().ascii_serialization() == "https://www.gta5-mods.com"
+            && file_url.origin().ascii_serialization() == "https://files.gta5-mods.com";
+        if (file_url.origin() != self.base_url.origin() && !trusted_cdn)
+            || !file_url.username().is_empty() || file_url.password().is_some()
+        {
+            bail!("refusing untrusted download URL");
+        }
 
         if url_only {
             return Ok(DownloadResult {
@@ -458,7 +490,7 @@ impl Gta5ModsClient {
             });
         }
 
-        let filename = extract_filename_from_url(&file_url);
+        let filename = extract_filename_from_url(&file_url)?;
         let dest_path = match out {
             Some(p) if p.is_dir() => p.join(&filename),
             Some(p) => p.to_path_buf(),
@@ -468,18 +500,32 @@ impl Gta5ModsClient {
             fs::create_dir_all(parent)?;
         }
 
+        if dest_path.exists() {
+            bail!("destination already exists: {}", dest_path.display());
+        }
+
         let dl_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 8
+                    || attempt.previous().first().map_or(true, |first| first.origin() != attempt.url().origin())
+                    || !attempt.url().username().is_empty() || attempt.url().password().is_some()
+                {
+                    attempt.error("untrusted download redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .connect_timeout(Duration::from_secs(30))
             .user_agent(USER_AGENT)
             .build()
             .context("failed to build download HTTP client")?;
         let referer = format!("{}/", self.base_url.as_str().trim_end_matches('/'));
         let cookie = build_cookie_header(&self.session, &file_url);
-        let requested_threads = threads.max(1);
+        let requested_threads = threads.clamp(1, 16);
 
         let (bytes, threads_used) = if requested_threads > 1 {
             match probe_range_support(&dl_client, &file_url, &referer, cookie.as_deref())? {
-                RangeProbe::Supported { total_size } if total_size >= 512 * 1024 => {
+                RangeProbe::Supported { total_size, etag } if total_size >= 512 * 1024 => {
                     let actual_threads = requested_threads
                         .min((total_size / (256 * 1024)).max(1) as usize);
                     if actual_threads > 1 {
@@ -490,6 +536,7 @@ impl Gta5ModsClient {
                             cookie.as_deref(),
                             &dest_path,
                             total_size,
+                            &etag,
                             actual_threads,
                             show_progress,
                         )?;
@@ -733,31 +780,43 @@ fn normalize_locale_prefix(locale: &str) -> String {
     }
 }
 
-fn extract_filename_from_url(url: &Url) -> String {
+fn extract_filename_from_url(url: &Url) -> Result<String> {
     let raw = url
         .path_segments()
         .and_then(|mut s| s.next_back())
         .filter(|s| !s.is_empty())
         .unwrap_or("mod-download.bin");
-    // Simple percent-decode for spaces/common characters
-    url::form_urlencoded::parse(format!("f={raw}").as_bytes())
+    // Decode a path segment, not a form value (literal '+' must be preserved).
+    let encoded = raw.replace('+', "%2B").replace('&', "%26");
+    let name = url::form_urlencoded::parse(format!("f={encoded}").as_bytes())
         .next()
         .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| raw.to_string())
+        .unwrap_or_else(|| raw.to_string());
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if name.is_empty() || name == "." || name == ".."
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+        || ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"].contains(&stem.as_str())
+    {
+        bail!("unsafe download filename");
+    }
+    Ok(name)
 }
 
 enum RangeProbe {
-    Supported { total_size: u64 },
+    Supported { total_size: u64, etag: String },
     FullResponse(reqwest::blocking::Response),
     Unsupported,
 }
 
-fn parse_total_from_content_range(header_val: &str) -> Option<u64> {
-    let (_, total_str) = header_val.trim().rsplit_once('/')?;
-    if total_str == "*" {
-        return None;
-    }
-    total_str.trim().parse::<u64>().ok()
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end, total): (u64, u64, u64) = (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
+    (start <= end && end < total).then_some((start, end, total))
 }
 
 fn probe_range_support(
@@ -766,54 +825,30 @@ fn probe_range_support(
     referer: &str,
     cookie: Option<&str>,
 ) -> Result<RangeProbe> {
-    let mut head_req = client.head(url.clone()).header(REFERER, referer);
+    let mut req = client.get(url.clone()).header(REFERER, referer)
+        .header(ACCEPT_ENCODING, "identity").header(RANGE, "bytes=0-0");
     if let Some(c) = cookie {
-        head_req = head_req.header(COOKIE, c);
+        req = req.header(COOKIE, c);
     }
-    if let Ok(resp) = head_req.send() {
-        if resp.status().is_success() {
-            let accepts_bytes = resp
-                .headers()
-                .get(ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
-            let content_len = resp
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            if accepts_bytes {
-                if let Some(total_size) = content_len {
-                    return Ok(RangeProbe::Supported { total_size });
-                }
+    let resp = req.send().context("failed to probe download URL")?;
+    match resp.status() {
+        StatusCode::OK => Ok(RangeProbe::FullResponse(resp)),
+        StatusCode::PARTIAL_CONTENT => {
+            let (_, _, total_size) = resp.headers().get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()).and_then(parse_content_range)
+                .filter(|(start, end, _)| *start == 0 && *end == 0)
+                .ok_or_else(|| anyhow!("invalid Content-Range in download probe"))?;
+            let etag = resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
+                .filter(|v| v.starts_with('"') && v.ends_with('"') && v.len() >= 2);
+            // Without a strong validator, separate responses cannot safely be combined.
+            match etag {
+                Some(etag) => Ok(RangeProbe::Supported { total_size, etag: etag.to_owned() }),
+                None => Ok(RangeProbe::Unsupported),
             }
         }
+        StatusCode::RANGE_NOT_SATISFIABLE => Ok(RangeProbe::Unsupported),
+        status => bail!("download probe failed with HTTP {status}"),
     }
-
-    let mut get_req = client
-        .get(url.clone())
-        .header(REFERER, referer)
-        .header(RANGE, "bytes=0-0");
-    if let Some(c) = cookie {
-        get_req = get_req.header(COOKIE, c);
-    }
-    let resp = get_req
-        .send()
-        .with_context(|| format!("failed to probe download URL {url}"))?;
-    if resp.status() == StatusCode::PARTIAL_CONTENT {
-        if let Some(total_size) = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_total_from_content_range)
-        {
-            return Ok(RangeProbe::Supported { total_size });
-        }
-    }
-    if resp.status().is_success() {
-        return Ok(RangeProbe::FullResponse(resp));
-    }
-    Ok(RangeProbe::Unsupported)
 }
 
 struct WorkerGuard<'a> {
@@ -826,23 +861,24 @@ impl Drop for WorkerGuard<'_> {
     }
 }
 
-fn temp_part_path(dest_path: &Path) -> PathBuf {
+fn create_part_file(dest_path: &Path) -> Result<(PathBuf, File)> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let mut os = dest_path.as_os_str().to_os_string();
-    os.push(".part");
-    PathBuf::from(os)
+    os.push(format!(".{}.{}.part", std::process::id(), nonce));
+    let path = PathBuf::from(os);
+    let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    Ok((path, file))
 }
 
 fn finalize_part_file(part_path: &Path, dest_path: &Path) -> Result<()> {
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
+    // A hard link publishes the complete file without replacing an existing destination.
+    // Both paths are on the same filesystem; unsupported filesystems fail safely.
+    if let Err(err) = fs::hard_link(part_path, dest_path) {
+        let _ = fs::remove_file(part_path);
+        return Err(err).context("failed to publish download without overwriting destination");
     }
-    fs::rename(part_path, dest_path).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            part_path.display(),
-            dest_path.display()
-        )
-    })
+    let _ = fs::remove_file(part_path);
+    Ok(())
 }
 
 fn download_parallel(
@@ -852,15 +888,16 @@ fn download_parallel(
     cookie: Option<&str>,
     dest_path: &Path,
     total_size: u64,
+    etag: &str,
     threads: usize,
     show_progress: bool,
 ) -> Result<u64> {
-    let part_path = temp_part_path(dest_path);
-    {
-        let f = File::create(&part_path)
-            .with_context(|| format!("failed to create temp file {}", part_path.display()))?;
-        f.set_len(total_size)
-            .with_context(|| format!("failed to pre-allocate {total_size} bytes"))?;
+    let (part_path, f) = create_part_file(dest_path)?;
+    let allocation = f.set_len(total_size);
+    drop(f);
+    if let Err(err) = allocation {
+        let _ = fs::remove_file(&part_path);
+        return Err(err).context("failed to pre-allocate download");
     }
 
     let chunk_size = total_size.div_ceil(threads as u64);
@@ -892,6 +929,8 @@ fn download_parallel(
                     part_ref,
                     c_start,
                     c_end,
+                    total_size,
+                    etag,
                     downloaded_ref,
                 )
             }));
@@ -931,6 +970,11 @@ fn download_parallel(
         eprintln!();
     }
 
+    let verification = OpenOptions::new().write(true).open(&part_path).and_then(|file| file.sync_all());
+    if let Err(err) = verification {
+        let _ = fs::remove_file(&part_path);
+        return Err(err).context("failed to sync download");
+    }
     finalize_part_file(&part_path, dest_path)?;
     Ok(total_size)
 }
@@ -944,6 +988,8 @@ fn download_chunk(
     part_path: &Path,
     start: u64,
     end: u64,
+    total_size: u64,
+    etag: &str,
     downloaded: &AtomicU64,
 ) -> Result<()> {
     let expected_len = end - start + 1;
@@ -956,6 +1002,8 @@ fn download_chunk(
             let mut req = client
                 .get(url.clone())
                 .header(REFERER, referer)
+                .header(ACCEPT_ENCODING, "identity")
+                .header(IF_RANGE, etag)
                 .header(RANGE, &range_header);
             if let Some(c) = cookie {
                 req = req.header(COOKIE, c);
@@ -968,6 +1016,14 @@ fn download_chunk(
                     "expected HTTP 206 for {range_header}, got {}",
                     resp.status()
                 );
+            }
+
+            let actual_range = resp.headers().get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()).and_then(parse_content_range);
+            if actual_range != Some((start, end, total_size))
+                || resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) != Some(etag)
+            {
+                bail!("range response does not match requested representation");
             }
 
             let mut file = OpenOptions::new()
@@ -983,10 +1039,10 @@ fn download_chunk(
                     break;
                 }
                 let remaining = expected_len.saturating_sub(written_this_attempt);
-                if remaining == 0 {
-                    break;
+                if n as u64 > remaining {
+                    bail!("range response exceeded requested length");
                 }
-                let to_write = (n as u64).min(remaining) as usize;
+                let to_write = n;
                 file.write_all(&buf[..to_write])?;
                 written_this_attempt += to_write as u64;
                 downloaded.fetch_add(to_write as u64, Ordering::Relaxed);
@@ -1008,6 +1064,9 @@ fn download_chunk(
                     downloaded.fetch_sub(written_this_attempt, Ordering::Relaxed);
                 }
                 last_err = Some(e);
+                if _attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(250 * (1 << _attempt)));
+                }
             }
         }
     }
@@ -1024,15 +1083,15 @@ fn download_single(
     _expected_size: Option<u64>,
     show_progress: bool,
 ) -> Result<u64> {
-    let mut req = client.get(url.clone()).header(REFERER, referer);
+    let mut req = client.get(url.clone()).header(REFERER, referer).header(ACCEPT_ENCODING, "identity");
     if let Some(c) = cookie {
         req = req.header(COOKIE, c);
     }
     let resp = req
         .send()
         .with_context(|| format!("failed to download {url}"))?;
-    if !resp.status().is_success() {
-        bail!("download failed with HTTP {} from {url}", resp.status());
+    if resp.status() != StatusCode::OK {
+        bail!("download failed with HTTP {}", resp.status());
     }
     write_response_to_file(resp, dest_path, show_progress)
 }
@@ -1047,9 +1106,15 @@ fn write_response_to_file(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let part_path = temp_part_path(dest_path);
-    let mut file = File::create(&part_path)
-        .with_context(|| format!("failed to create file {}", part_path.display()))?;
+    if resp.status() != StatusCode::OK {
+        bail!("expected complete HTTP 200 download");
+    }
+    if resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html") || v.starts_with("application/json"))
+    {
+        bail!("server returned an HTML or JSON page instead of an archive");
+    }
+    let (part_path, mut file) = create_part_file(dest_path)?;
 
     let mut total_written = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -1069,9 +1134,13 @@ fn write_response_to_file(
                 last_draw = Instant::now();
             }
         }
-        file.flush()?;
+        if total_size.is_some_and(|size| size != total_written) {
+            bail!("incomplete download");
+        }
+        file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&part_path);
@@ -1104,4 +1173,21 @@ fn print_progress(done: u64, total: Option<u64>, threads: usize, elapsed: Durati
         eprint!("\rDownloading [{threads}t]: {done_mb:.2} MB | {speed_mb:.2} MB/s   ");
     }
     let _ = io::stderr().flush();
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn filenames_and_ranges_are_validated() {
+        let url = |path: &str| Url::parse(&format!("https://files.gta5-mods.com/{path}")).unwrap();
+        assert_eq!(extract_filename_from_url(&url("a+b%20c.zip")).unwrap(), "a+b c.zip");
+        for path in ["%2Fetc%2Fpasswd", "..%5Cfile.zip", "CON.zip", "file%3Astream", "name."] {
+            assert!(extract_filename_from_url(&url(path)).is_err());
+        }
+        assert_eq!(parse_content_range("bytes 0-0/100"), Some((0, 0, 100)));
+        assert_eq!(parse_content_range("bytes 1-0/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+    }
 }

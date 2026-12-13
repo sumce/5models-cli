@@ -11,3 +11,9 @@ session.json
 .env
 .DS_Store
 Thumbs.db
+
+.gta5mods-session.json
+*.part
+*.part.json
+session.json.*.tmp
+.gta5mods-session.json.*.tmp

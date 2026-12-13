@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use gta5mods_cli::client::Gta5ModsClient;
 use gta5mods_cli::session::default_session_path;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -64,7 +64,7 @@ enum Commands {
     Login {
         #[arg(short, long)]
         username: String,
-        #[arg(short, long, env = "GTA5MODS_PASSWORD")]
+        #[arg(short, long, env = "GTA5MODS_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         #[arg(long)]
         no_remember: bool,
@@ -97,7 +97,7 @@ enum Commands {
         #[arg(short, long, value_enum)]
         sort: Option<SortOrder>,
         /// Page number (1-based)
-        #[arg(short, long, default_value_t = 1)]
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         page: u32,
     },
     /// Search mods by keyword (/search/{query})
@@ -105,7 +105,7 @@ enum Commands {
         query: String,
         #[arg(short, long, value_enum)]
         sort: Option<SortOrder>,
-        #[arg(short, long, default_value_t = 1)]
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         page: u32,
     },
     /// Inspect mod details, versions, stats, and comments
@@ -126,10 +126,10 @@ enum Commands {
         /// Output file path or directory
         #[arg(short, long)]
         out: Option<PathBuf>,
-        /// Only resolve and print the direct files.gta5-mods.com URL
+        /// Only resolve and print the trusted direct download URL
         #[arg(long)]
         url_only: bool,
-        /// Number of concurrent download threads (uses HTTP Range requests when supported)
+        /// Number of download threads (capped at 16, requires a strong ETag for parallel mode)
         #[arg(short = 'j', long, default_value_t = 8)]
         threads: usize,
         /// Hide download progress output
@@ -180,8 +180,9 @@ enum CommentCommands {
 }
 
 fn read_password_prompt() -> Result<String> {
-    eprint!("Password: ");
-    io::stderr().flush()?;
+    if io::stdin().is_terminal() {
+        return Err(anyhow!("provide the password via a trusted password manager piped to stdin; interactive echoing is disabled"));
+    }
     let mut pw = String::new();
     io::stdin().read_line(&mut pw)?;
     let pw = pw.trim_end_matches(['\r', '\n']).to_string();
@@ -198,6 +199,9 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.base_url.trim_end_matches('/') != "https://www.gta5-mods.com" && cli.session.is_none() {
+        return Err(anyhow!("custom base URLs require an explicit --session path"));
+    }
     let session_path = cli.session.unwrap_or_else(default_session_path);
     let mut client = Gta5ModsClient::new(&cli.base_url, &cli.locale, session_path)?;
 
@@ -227,8 +231,9 @@ fn main() -> Result<()> {
                 }
                 println!("Session saved to: {}", client.session_path().display());
             } else {
-                println!("Login failed: {:?}", res.errors);
+                eprintln!("Login failed");
             }
+            if !res.success { std::process::exit(10); }
         }
         Commands::Logout => {
             let removed = client.logout()?;
@@ -460,6 +465,7 @@ fn main() -> Result<()> {
                     res.success
                 );
             }
+            if !res.success { std::process::exit(1); }
         }
         Commands::Follow { target } => {
             let file_id = client.resolve_file_id(&target)?;
@@ -469,6 +475,7 @@ fn main() -> Result<()> {
             } else {
                 println!("Followed file {} -> success={}", file_id, res.success);
             }
+            if !res.success { std::process::exit(1); }
         }
         Commands::Bookmark { target } => {
             let file_id = client.resolve_file_id(&target)?;
@@ -478,6 +485,7 @@ fn main() -> Result<()> {
             } else {
                 println!("Bookmarked file {} -> success={}", file_id, res.success);
             }
+            if !res.success { std::process::exit(1); }
         }
         Commands::Comment { action } => match action {
             CommentCommands::Add {
@@ -502,8 +510,8 @@ fn main() -> Result<()> {
                         "Failed to post comment: {}",
                         res.error.as_deref().unwrap_or("unknown error")
                     );
-                    std::process::exit(1);
                 }
+                if !res.success { std::process::exit(1); }
             }
             CommentCommands::Delete { comment_id } => {
                 let res = client.delete_comment(comment_id)?;
@@ -515,6 +523,7 @@ fn main() -> Result<()> {
                         res.comment_id, res.success
                     );
                 }
+                if !res.success { std::process::exit(1); }
             }
         },
     }
