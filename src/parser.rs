@@ -98,7 +98,7 @@ pub fn parse_listing(html: &str, final_url: &str) -> Result<BrowseResult> {
             .and_then(|a| a.value().attr("title"))
             .map(clean_text)
             .filter(|s| !s.is_empty());
-        let title = title_from_span.or(title_from_attr).unwrap_or_default();
+        let Some(title) = title_from_span.or(title_from_attr) else { continue; };
 
         let thumbnail = card
             .select(&img_sel)
@@ -333,7 +333,7 @@ pub fn parse_mod_detail(html: &str, page_url: &str) -> Result<ModDetail> {
             ver_name = clean_text(&direct_txt);
             is_current = left
                 .select(&sel("span"))
-                .any(|s| s.text().collect::<String>().contains("current"));
+                .any(|s| { let text = s.text().collect::<String>(); let text = text.trim().to_lowercase(); matches!(text.as_str(), "current" | "(current)" | "当前" | "（当前）" | "当前版本") });
 
             let p_items: Vec<String> = left
                 .select(&sel("p span.num-downloads"))

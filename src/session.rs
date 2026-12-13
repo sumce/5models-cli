@@ -1,7 +1,8 @@
 use crate::models::{SessionData, StoredCookie};
 use anyhow::{Context, Result};
 use reqwest::header::HeaderMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -24,13 +25,30 @@ pub fn load_session(path: &Path) -> Result<SessionData> {
 }
 
 pub fn save_session(path: &Path, session: &SessionData) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
-    let json = serde_json::to_string_pretty(session)?;
-    fs::write(path, json)
-        .with_context(|| format!("failed to write session file {}", path.display()))?;
+    let json = serde_json::to_vec_pretty(session)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".{}.{}.tmp", std::process::id(), nonce));
+    let temp = PathBuf::from(temp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let result = file.write_all(&json).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(err).context("failed to save session atomically");
+    }
     Ok(())
 }
 
@@ -65,6 +83,7 @@ pub fn update_cookies_from_headers(session: &mut SessionData, headers: &HeaderMa
         let mut domain = default_host.to_string();
         let mut path = "/".to_string();
         let mut secure = false;
+        let mut host_only = true;
         let mut expired = false;
 
         for attr in parts {
@@ -72,7 +91,7 @@ pub fn update_cookies_from_headers(session: &mut SessionData, headers: &HeaderMa
                 let k_low = k.trim().to_ascii_lowercase();
                 let v = v.trim();
                 match k_low.as_str() {
-                    "domain" if !v.is_empty() => domain = v.to_string(),
+                    "domain" if !v.is_empty() => { domain = v.trim_start_matches('.').to_ascii_lowercase(); host_only = false; },
                     "path" if !v.is_empty() => path = v.to_string(),
                     "max-age" => {
                         if v.parse::<i64>().is_ok_and(|n| n <= 0) {
@@ -86,6 +105,10 @@ pub fn update_cookies_from_headers(session: &mut SessionData, headers: &HeaderMa
             }
         }
 
+        if !default_host.eq_ignore_ascii_case(&domain) && !default_host.to_ascii_lowercase().ends_with(&format!(".{domain}")) {
+            continue;
+        }
+        if !host_only && !domain.contains('.') { continue; }
         if expired || val.is_empty() {
             session.cookies.remove(&name);
         } else {
@@ -97,6 +120,7 @@ pub fn update_cookies_from_headers(session: &mut SessionData, headers: &HeaderMa
                     domain,
                     path,
                     secure,
+                    host_only,
                 },
             );
         }
@@ -117,8 +141,8 @@ pub fn build_cookie_header(session: &SessionData, url: &Url) -> Option<String> {
             }
             let c_domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
             let h_low = host.to_ascii_lowercase();
-            let domain_ok = h_low == c_domain || h_low.ends_with(&format!(".{c_domain}"));
-            let path_ok = req_path.starts_with(&c.path);
+            let domain_ok = h_low == c_domain || (!c.host_only && h_low.ends_with(&format!(".{c_domain}")));
+            let path_ok = req_path == c.path || (req_path.starts_with(&c.path) && (c.path.ends_with('/') || req_path.as_bytes().get(c.path.len()) == Some(&b'/')));
             domain_ok && path_ok
         })
         .map(|c| format!("{}={}", c.name, c.value))

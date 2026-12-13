@@ -65,7 +65,7 @@ def analyze(xml_path: Path) -> dict:
                         names = [c.strip().split("=", 1)[0] for c in v.split(";") if "=" in c]
                         req_headers[k] = f"<cookies: {', '.join(names)}>"
                     else:
-                        req_headers[k] = v.strip()
+                        req_headers[k.lower()] = v.strip()
 
             resp_headers = {}
             set_cookies = []
@@ -74,31 +74,19 @@ def analyze(xml_path: Path) -> dict:
                     k, v = line.split(":", 1)
                     if k.lower() == "set-cookie":
                         set_cookies.append(v.strip().split("=", 1)[0])
-                    elif k.lower() in ("content-type", "location", "cache-control"):
+                    elif k.lower() in ("content-type", "cache-control"):
                         resp_headers[k] = v.strip()
             if set_cookies:
                 resp_headers["Set-Cookie"] = sorted(set(set_cookies))
 
-            # Mask password in login request preview
-            req_body_text = ""
-            if req_body:
-                req_body_text = req_body.decode("utf-8", errors="replace")
-                req_body_text = re.sub(r"(user%5Bpassword%5D=)[^&]+", r"\1<REDACTED>", req_body_text)
-
-            resp_preview = ""
-            if mimetype in ("JSON", "script", "") and host == "www.gta5-mods.com" and len(resp_body) < 16384:
-                resp_preview = resp_body.decode("utf-8", errors="replace")[:500]
-
+            # Do not retain request bodies, response previews, or query strings by default.
             endpoints[(host, method, norm_path, status, mimetype)].append(
                 {
-                    "url": url,
-                    "query": parsed.query,
-                    "content_type": req_headers.get("Content-Type"),
-                    "csrf_header": "X-Csrf-Token" in req_headers,
-                    "ajax": req_headers.get("X-Requested-With") == "XMLHttpRequest",
-                    "req_body": req_body_text[:400],
+                    "path": norm_path,
+                    "content_type": req_headers.get("content-type"),
+                    "csrf_header": "x-csrf-token" in req_headers,
+                    "ajax": req_headers.get("x-requested-with") == "XMLHttpRequest",
                     "resp_headers": resp_headers,
-                    "resp_preview": resp_preview,
                     "resp_len": len(resp_body),
                 }
             )

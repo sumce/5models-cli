@@ -24,7 +24,9 @@ cargo build --release
 
 ```powershell
 # 登录并持久化 Cookie / CSRF 会话
-cargo run -- login --username <USER> --password <PASS>
+# Pipe a password from a trusted secret manager to stdin; avoid command-line passwords.
+# Example (PowerShell; configure the environment variable securely before use):
+cargo run -- login --username <USER>
 
 # 查看当前会话状态（加 --verify 联网校验）
 cargo run -- whoami --verify
@@ -72,3 +74,7 @@ cargo run -- comment delete 2494877
 - **Release 工作流** ([`.github/workflows/release.yml`](.github/workflows/release.yml))：推送形如 `v0.1.0` 的标签（或手动触发 `workflow_dispatch`）时，自动构建并发布单文件版 Release 附件（`gta5mods-windows-x86_64.exe`、`gta5mods-linux-x86_64`）。
 
 
+
+### Security and download behavior
+
+Interactive password echo is disabled. Use a trusted password manager to pipe the password into stdin or set `GTA5MODS_PASSWORD` securely; the legacy `--password` option is discouraged. Session files contain sensitive credentials and remain plaintext; Unix files are created with mode 0600 and replaced atomically. Windows users should keep the session in a private user directory. Custom base URLs require a separate explicit session path. API redirects must stay on the same origin; direct downloads are restricted to the site and its known file host. Downloads never overwrite existing files, require a filesystem supporting hard links, and use at most 16 threads. Parallel downloads require a strong ETag and matching Content-Range; otherwise a full download is used when possible. Interrupted transfers are not resumable yet.

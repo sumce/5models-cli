@@ -239,6 +239,7 @@ fn handle_conn(mut stream: std::net::TcpStream, state: &MockState) {
                         vec![
                             "Accept-Ranges: bytes".to_string(),
                             format!("Content-Range: bytes {start}-{end}/{}", big_payload.len()),
+                            "ETag: \"mock-v1\"".to_string(),
                         ],
                         "application/x-rar-compressed",
                         slice,
@@ -401,7 +402,11 @@ fn end_to_end_mock_api_flow() {
                 && h.to_ascii_lowercase().contains("range:")
         })
         .count();
-    assert_eq!(range_reqs, 4);
+    assert_eq!(range_reqs, 5);
+
+    // Existing files must not be overwritten.
+    assert!(client.download("/zh/vehicles/big-mod/download/999", None, Some(&dl_path), false, 4, false).is_err());
+    assert_eq!(std::fs::read(dl_path.join("big_mod.rar")).unwrap(), expected_big);
 
     // 7. Like / Unlike / Follow / Bookmark
     assert!(client.like(251990, false).unwrap().success);
