@@ -318,6 +318,10 @@ fn end_to_end_mock_api_flow() {
 
     let mut client = Gta5ModsClient::new(&base_url, "zh", session_path.clone()).unwrap();
 
+    // Reject foreign origins before sending any API request.
+    assert!(client.mod_info("https://example.invalid/vehicles/test").is_err());
+    assert!(state.requests.lock().unwrap().is_empty());
+
     // 1. Login
     let login = client.login("testuser", "secret", true).unwrap();
     assert!(login.success);
@@ -360,6 +364,7 @@ fn end_to_end_mock_api_flow() {
     assert!(info.comments[0].is_pinned);
 
     let dl_path = temp_dir.join("downloads");
+    std::fs::create_dir_all(&dl_path).unwrap();
     let dl = client
         .download(
             "vehicles/bmw-m3-m-performance-2021-add-on-extras",
